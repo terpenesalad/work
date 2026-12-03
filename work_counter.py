@@ -132,6 +132,29 @@ def win_single_instance() -> bool:
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
+def win_set_topmost(root: tk.Tk, on: bool) -> None:
+    """Put the widget in (or take it out of) Windows' always-on-top layer and bring it to
+    the front of that layer, without stealing focus. Windows quietly drops or buries
+    topmost windows at times, so this is re-applied every second."""
+    if not IS_WIN:
+        root.attributes("-topmost", on)
+        return
+    import ctypes
+    from ctypes import wintypes
+    try:
+        u32 = ctypes.windll.user32
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
+        u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        hwnd = u32.GetParent(root.winfo_id())
+        insert_after = wintypes.HWND(-1 if on else -2)  # HWND_TOPMOST / HWND_NOTOPMOST
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+        u32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    except Exception:
+        root.attributes("-topmost", on)
+
+
 def win_round_corners(root: tk.Tk) -> None:
     if not IS_WIN:
         return
@@ -187,6 +210,7 @@ class Widget:
         self.cfg = load_config()
         self.days_win: DaysDialog | None = None
         self.settings_win: SettingsDialog | None = None
+        self._menu_open = False
 
         root.title("Work Counter")
         root.overrideredirect(True)
@@ -310,7 +334,17 @@ class Widget:
             FG, (HOLIDAY if holiday else ACCENT) if counted else DIM,
         )
         if reschedule:
+            self._keep_on_top()
             self.root.after(1000, self.tick)
+
+    def _keep_on_top(self):
+        # Not while the menu or a dialog is open, or the widget would jump over them.
+        if not self.cfg["topmost"] or self._menu_open:
+            return
+        for w in (self.days_win, self.settings_win):
+            if w is not None and w.winfo_exists():
+                return
+        win_set_topmost(self.root, True)
 
     def set_counted(self, day: date, counted: bool):
         key = day.isoformat()
@@ -367,11 +401,16 @@ class Widget:
             m.add_checkbutton(label="Start with Windows", variable=self._auto, command=self.toggle_autostart)
         m.add_separator()
         m.add_command(label="Quit", command=self.root.destroy)
-        m.tk_popup(e.x_root, e.y_root)
+        self._menu_open = True
+        try:
+            m.tk_popup(e.x_root, e.y_root)  # blocks until the menu closes on Windows
+        finally:
+            m.grab_release()
+            self._menu_open = False
 
     def toggle_topmost(self):
         self.cfg["topmost"] = self._top.get()
-        self.root.attributes("-topmost", self.cfg["topmost"])
+        win_set_topmost(self.root, self.cfg["topmost"])
         self.save()
 
     def toggle_autostart(self):
